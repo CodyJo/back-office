@@ -22,6 +22,7 @@ This is the product story:
 
 ## Table of Contents
 
+- [Implementation Status](#implementation-status)
 - [Why Back Office](#why-back-office)
   - [What It Demonstrates](#what-it-demonstrates)
   - [What Makes It Credible](#what-makes-it-credible)
@@ -54,6 +55,54 @@ This is the product story:
 - [Governance](#governance)
 - [Docs](#docs)
 - [Handoff](#handoff)
+
+---
+
+## Implementation Status
+
+The diagrams and tables below describe both what runs today and where the
+architecture is headed. This matrix is the honest separation of the two. The
+control-plane primitives are **additive and land in phases**, so several are
+real-but-not-yet-the-default. Verified against the code on `main` and the test
+suite (`1391 passing, 5 skipped`).
+
+**Legend**
+
+- **Working** — implemented, tested, and operational today.
+- **Partial** — real and in use, but with a documented gap: a parallel legacy path, opt-in adoption, or enforcement that is not yet everywhere.
+- **Planned** — designed (a model, doc, or phase entry exists) but not yet built or integrated.
+- **Aspirational** — north-star framing, intentionally gated off and not a near-term deliverable.
+
+| Capability | Status | Notes |
+|---|---|---|
+| Multi-department audits (QA · SEO · ADA · Compliance · Monetization · Product · Cloud Ops) | **Working** | Shell agents in `agents/`; AI passes need a configured backend (Claude/Codex). |
+| Deterministic OSS scanners ($0, no AI) | **Working** | `backoffice/scanners/` — semgrep/ruff/bandit/pip-audit/etc. with a SHA-skip cache. |
+| Findings → backlog: normalization, content-hash dedup, recurrence, `trust_class` | **Working** | `backoffice/backlog.py`; objective vs advisory stamped on every finding. |
+| Dashboard aggregation, local server, operator APIs | **Working** | `backoffice/aggregate.py`, `backoffice/server.py`. |
+| Task queue lifecycle + append-only history | **Working** | `backoffice/tasks.py`. |
+| Atomic writes + advisory file locking | **Working** | `backoffice/store/atomic.py`, `LockFile`. |
+| Atomic task checkout (one agent claims a task) | **Working** | `Store.checkout_task`; concurrent losers get a structured `CheckoutConflict`. |
+| Run records + lifecycle (failed/cancelled/timed-out/retry) | **Working** | `results/runs/<id>.json`. |
+| Per-agent API tokens (issue / authenticate / revoke; SHA-256 hashes only) | **Working** | `backoffice/auth.py`; plaintext returned once at issuance. |
+| Agent registry · budgets · routines · adapters · policy gates · overnight ledger | **Working** | Each is a typed, tested module; autonomy gates are policy-as-data. |
+| Safe-apply (worktree → verify → commit / rollback) | **Working** | Dry-run by default; `--apply` to mutate. |
+| Storage abstraction behind a `Store` interface | **Partial** | `Store`/`FileStore` + atomic primitives are done and tested, but ~50 legacy direct-write call sites remain. The Store is **opt-in per call site**, not yet the single I/O path. |
+| Single validated task-transition path | **Partial** | A transition table (`domain/state_machines.py`) and `Store.transition_task` exist and fail closed where used — but CLI (`tasks.py`) and HTTP (`server.py`) still mutate task state on **parallel guarded paths** rather than one path. Every HTTP handler now routes through `_guard_transition` before mutating, but audit events are appended after the mutation, not atomically with it. |
+| First-class Approval records | **Partial** | The `Approval` model (scope `plan\|run\|merge`, full state machine) exists, but operational approvals are still stored embedded in `task["approval"]` and **synthesized at read time**; the agent approval endpoints emit audit events only and are not persisted standalone. Scope is not yet enforced. |
+| API auth enforcement | **Partial** | The token system is real and the separate hardened `api-server` refuses a non-loopback bind without a key. The **default dashboard `serve` process is localhost-trust with an *optional* key** — treat it as local-only until auth is enforced there. |
+| Draft GitHub PR from approved work | **Partial** | `/api/tasks/request-pr` prepares a branch / draft PR via `gh`; GitHub review remains the merge gate by design. |
+| Retire legacy direct-write paths (all I/O behind the Store) | **Planned** | Completes the storage-abstraction migration. |
+| CLI + HTTP converge on `Store.transition_task` as the only transition path | **Planned** | Phase 3 in `docs/architecture/phased-roadmap.md`. |
+| Persisted first-class `Approval` records with enforced scope | **Planned** | Replace embedded `task["approval"]` with stored records. |
+| Enforced auth on the dashboard server before any non-local posture | **Planned** | Required before any non-localhost / production deployment. |
+| Unattended overnight autonomy performing repo mutation / deploy across the portfolio | **Aspirational** | Gated off by default; auto-merge and production deploy stay disabled. |
+| Shell agents fully promoted to registered agents that own control-plane decisions | **Aspirational** | Shell stays an adapter; Python owns policy, state, and approval. |
+
+> The product story and architecture diagrams elsewhere in this README describe
+> the **target shape**. Where a capability above is marked Partial or Planned,
+> trust this matrix over the narrative.
+
+[Back to top](#table-of-contents)
 
 ---
 
