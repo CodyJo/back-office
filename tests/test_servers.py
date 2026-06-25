@@ -7,6 +7,7 @@ from http.client import HTTPConnection
 from pathlib import Path
 
 import pytest
+import yaml
 
 from backoffice.server import (
     ALL_DEPTS,
@@ -1286,3 +1287,79 @@ class TestAPIModuleConstants:
     def test_expected_departments_present(self) -> None:
         for dept in ("qa", "seo", "ada", "compliance", "monetization", "product", "cloud-ops"):
             assert dept in API_DEPT_SCRIPTS
+
+
+# ---------------------------------------------------------------------------
+# Integration: product-approval transition guard (fail-closed)
+# ---------------------------------------------------------------------------
+
+
+class TestProductApproveTransitionGuard:
+    """`/api/ops/product/approve` must route through the task-transition guard.
+
+    Regression: the handler previously set ``task["status"] = "approved"``
+    unconditionally, bypassing ``TASK_TRANSITIONS`` and — worse — adding the
+    target to config *before* the state mutation. An illegal transition must
+    fail closed (409) and must not perform the config side effect.
+    """
+
+    def _post(self, host, port, path: str, payload: dict):
+        body = json.dumps(payload).encode()
+        headers = {
+            "Content-Type": "application/json",
+            "Content-Length": str(len(body)),
+            "Origin": f"http://localhost:{port}",
+        }
+        conn = HTTPConnection(host, port, timeout=5)
+        conn.request("POST", path, body=body, headers=headers)
+        resp = conn.getresponse()
+        return resp.status, json.loads(resp.read().decode())
+
+    def _suggest(self, host, port, tmp_root: Path, name: str = "demo-product"):
+        # local_path inside tmp_root is an approved project root, so the
+        # downstream _add_product_from_payload path validation passes.
+        status, data = self._post(host, port, "/api/ops/product/suggest", {
+            "name": name,
+            "source": "local",
+            "local_path": str(tmp_root / name),
+            "language": "python",
+            "by": "tester",
+        })
+        assert status == 200, data
+        return data["task"]["id"]
+
+    def _config_targets(self, tmp_root: Path) -> dict:
+        config_path = tmp_root / "config" / "backoffice.yaml"
+        payload = yaml.safe_load(config_path.read_text()) or {}
+        return payload.get("targets") or {}
+
+    def test_legal_transition_approves_and_adds_target(
+        self, live_server, tmp_root: Path
+    ) -> None:
+        host, port = live_server
+        task_id = self._suggest(host, port, tmp_root)
+
+        # pending_approval -> approved is legal.
+        status, data = self._post(host, port, "/api/ops/product/approve", {"id": task_id})
+        assert status == 200, data
+        assert data["task"]["status"] == "approved"
+        assert "demo-product" in self._config_targets(tmp_root)
+
+    def test_illegal_transition_blocks_and_skips_side_effect(
+        self, live_server, tmp_root: Path
+    ) -> None:
+        host, port = live_server
+        task_id = self._suggest(host, port, tmp_root)
+
+        # Drive the task to a terminal state without ever approving it.
+        status, _ = self._post(host, port, "/api/tasks/cancel", {"id": task_id})
+        assert status == 200
+
+        # cancelled -> approved is illegal: must 409 and must NOT add the target.
+        status, data = self._post(host, port, "/api/ops/product/approve", {"id": task_id})
+        assert status == 409, data
+        assert data["error"] == "illegal_transition"
+        assert data["from"] == "cancelled"
+        assert data["to"] == "approved"
+        # The fix guards before the config side effect — product never added.
+        assert "demo-product" not in self._config_targets(tmp_root)

@@ -2175,6 +2175,14 @@ class DashboardHandler(http.server.SimpleHTTPRequestHandler):
             self._json_response(400, {"error": "task does not contain a suggested product payload"})
             return
 
+        actor = (body.get("by") or "operator").strip()
+        note = (body.get("note") or "Approved product suggestion and added target").strip()
+        from_state = str(task.get("status", "pending_approval"))
+        # Fail closed before any side effect: an illegal transition must not
+        # add the product and then 409. Guard first, mutate config second.
+        if not self._guard_transition(from_state, "approved"):
+            return
+
         payload = dict(suggestion)
         payload.update({k: v for k, v in body.items() if k not in {"id", "by", "note"}})
         try:
@@ -2183,8 +2191,6 @@ class DashboardHandler(http.server.SimpleHTTPRequestHandler):
             self._json_response(500, {"error": str(exc)})
             return
 
-        actor = (body.get("by") or "operator").strip()
-        note = (body.get("note") or "Approved product suggestion and added target").strip()
         task["status"] = "approved"
         task["updated_at"] = iso_now()
         task["approval"] = {
@@ -2195,6 +2201,9 @@ class DashboardHandler(http.server.SimpleHTTPRequestHandler):
         }
         append_history(task, "approved", actor, note)
         self._save_task_queue(context)
+        self._emit_task_transition_audit(
+            task_id, from_state, "approved", actor, note, action="task.approve"
+        )
         self._json_response(200, {"ok": True, "task": task, "product": add_result})
 
     def _handle_ops_product_add(self) -> None:
